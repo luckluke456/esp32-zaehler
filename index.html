@@ -44,7 +44,7 @@ const charId='7c0ffee1-1234-4567-8901-123456789abc';
 let device=null, characteristic=null, busy=false, queue=Promise.resolve(), session=0;
 function bleUI(){ $('bleConnect').disabled=busy||!user||!connected||!ready||!!device?.gatt?.connected; $('bleDisconnect').hidden=!device?.gatt?.connected; }
 function bleMessage(msg){$('bleInfo').textContent=msg;}
-function disconnectBLE(){session++;if(characteristic)characteristic.removeEventListener('characteristicvaluechanged',onCoffee);characteristic=null;if(device?.gatt?.connected)device.gatt.disconnect();device=null;$('bleState').textContent='Nicht verbunden';bleUI();}
+function disconnectBLE(){session++;device?.removeEventListener('gattserverdisconnected',onLost);if(characteristic)characteristic.removeEventListener('characteristicvaluechanged',onCoffee);characteristic=null;if(device?.gatt?.connected)device.gatt.disconnect();device=null;$('bleState').textContent='Nicht verbunden';bleUI();}
 async function saveCounter(value, token, uid){
  if(token!==session||user?.uid!==uid||!connected||!ready) return;
  const day=fmt(today());let delta=0, reset=false, first=false;
@@ -61,10 +61,85 @@ async function saveCounter(value, token, uid){
 }
 function receive(view){if(view.byteLength!==4){bleMessage('Ungueltiger Bluetooth-Wert.');return;}const value=view.getUint32(0,true), token=session, uid=user?.uid;queue=queue.catch(()=>{}).then(()=>saveCounter(value,token,uid)).catch(e=>bleMessage('Synchronisierung fehlgeschlagen: '+e.message));}
 function onCoffee(e){receive(e.target.value);}
-$('bleConnect').onclick=async()=>{if(!user||!connected||!ready)return;if(!navigator.bluetooth){bleMessage('Web Bluetooth nicht verfuegbar. Bitte Bluefy oder Edge/Chrome verwenden.');return;}busy=true;bleUI();const token=++session;try{const selected=await navigator.bluetooth.requestDevice({filters:[{services:[serviceId]}]});if(token!==session)return;device=selected;device.addEventListener('gattserverdisconnected',()=>{if(device!==selected)return;disconnectBLE();bleMessage('Verbindung getrennt. Erneut verbinden, um nachzuholen.');},{once:true});const server=await device.gatt.connect();if(token!==session){server.disconnect();return;}const service=await server.getPrimaryService(serviceId);characteristic=await service.getCharacteristic(charId);const initial=await characteristic.readValue();receive(initial);characteristic.addEventListener('characteristicvaluechanged',onCoffee);await characteristic.startNotifications();receive(await characteristic.readValue());$('bleState').textContent='Verbunden';}catch(e){disconnectBLE();bleMessage(e.message);}finally{busy=false;bleUI();}};
-$('bleDisconnect').onclick=disconnectBLE;
-onAuthStateChanged(auth,()=>{disconnectBLE();bleUI();});
-let wasOnline=false;setInterval(()=>{bleUI();const online=!!user&&connected&&ready;if(online&&!wasOnline&&characteristic)characteristic.readValue().then(receive).catch(e=>bleMessage(e.message));wasOnline=online;},1000);
+let remembered=null, retryAt=0, retryDelay=1000, wasOnline=false;
+const preferenceKey=()=> 'coffee-pad-device:'+user.uid;
+function storedId(){
+ try{return localStorage.getItem(preferenceKey())}catch{return null}
+}
+function remember(id){
+ try{if(id)localStorage.setItem(preferenceKey(),id);else localStorage.removeItem(preferenceKey())}catch{}
+}
+let paused=false;
+async function connectPad(manual){
+ if(busy||!user||!connected||!ready||device?.gatt?.connected)return;
+ const bluetooth=navigator.bluetooth;
+ if(!bluetooth){if(manual)bleMessage('Dieser Browser unterstützt Web Bluetooth nicht.');return;}
+ const id=storedId();
+ if(!manual&&!remembered&&(!id||!bluetooth.getDevices))return;
+ busy=true;bleUI();
+ const token=++session;
+ try{
+  let selected=remembered;
+  if(manual){
+   selected=await bluetooth.requestDevice({filters:[{services:[serviceId]}]});
+  }else if(!selected){
+   selected=(await bluetooth.getDevices()).find(item=>item.id===id);
+   if(token!==session)return;
+   if(!selected){paused=true;bleMessage('Bitte CoffeePad erneut auswählen.');return;}
+  }
+  if(token!==session)return;
+  remembered=selected;paused=false;remember(selected.id);
+  device=selected;
+  selected.addEventListener('gattserverdisconnected',onLost);
+  $('bleState').textContent='Verbindung wird aufgebaut …';
+  const server=await selected.gatt.connect();
+  if(token!==session){server.disconnect();return;}
+  const service=await server.getPrimaryService(serviceId);
+  const channel=await service.getCharacteristic(charId);
+  if(token!==session)return;
+  characteristic=channel;
+  channel.addEventListener('characteristicvaluechanged',onCoffee);
+  await channel.startNotifications();
+  const value=await channel.readValue();
+  if(token!==session)return;
+  receive(value);retryDelay=1000;
+  $('bleState').textContent='Verbunden';
+ }catch(e){
+  if(token===session){
+   disconnectBLE();
+   if(e.name!=='NotFoundError'||!manual)bleMessage(e.message);
+  }
+ }finally{
+  retryAt=Date.now()+retryDelay;
+  if(!characteristic)retryDelay=Math.min(retryDelay*2,30000);
+  busy=false;bleUI();
+ }
+}
+function onLost(e){
+ if(device!==e.target)return;
+ disconnectBLE();retryAt=Date.now()+1000;
+ bleMessage('Verbindung verloren. CoffeePad wird erneut verbunden.');
+}
+$('bleConnect').onclick=()=>connectPad(true);
+$('bleDisconnect').onclick=()=>{
+ paused=true;remembered=null;remember(null);disconnectBLE();
+ bleMessage('Automatische Verbindung ausgeschaltet.');
+};
+onAuthStateChanged(auth,()=>{
+ remembered=null;paused=false;retryAt=0;retryDelay=1000;disconnectBLE();
+});
+function checkConnection(){
+ bleUI();
+ const online=!!user&&connected&&ready;
+ if(online&&!wasOnline&&characteristic){
+  const token=session;
+  characteristic.readValue().then(value=>{if(token===session)receive(value)}).catch(e=>{if(token===session)bleMessage(e.message)});
+ }
+ wasOnline=online;
+ if(online&&!paused&&!document.hidden&&Date.now()>=retryAt)connectPad(false);
+}
+setInterval(checkConnection,1000);
+document.addEventListener('visibilitychange',checkConnection);
 } catch (e) {
  $('syncStatus').textContent='Offline – lokale Ansicht';
  $('login').hidden=true;
